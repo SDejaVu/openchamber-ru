@@ -17,7 +17,7 @@ cd openchamber-ru
 install-ru.cmd
 ```
 
-Можно и без git: скачайте ZIP этого репозитория, распакуйте и запустите `install-ru.cmd`.
+Можно и без git: скачайте [ZIP последнего релиза](https://github.com/SDejaVu/openchamber-ru/releases/latest), распакуйте и запустите `install-ru.cmd`.
 
 Затем перезапустите OpenChamber и выберите **Настройки → Общие → Язык → Русский**.
 
