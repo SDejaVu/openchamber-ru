@@ -8,5 +8,8 @@ if errorlevel 1 (
   exit /b 1
 )
 node reapply.js %*
+if errorlevel 1 goto end
+node autostart.js %*
+:end
 echo.
 pause

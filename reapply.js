@@ -3,23 +3,16 @@
 //   node reapply.js                 найти OpenChamber автоматически
 //   node reapply.js "D:\Apps\OpenChamber"
 //   node reapply.js --dir="D:\Apps\OpenChamber"
-//   node reapply.js --restore       вернуть бандлы из backup-auto
+//   node reapply.js --restore       вернуть исходные бандлы из backup-auto
 //
 // Скрипт не зависит от версии: находит katex.min-*.js сам, поэтому работает
 // после обновлений OpenChamber, когда меняются хэши в именах файлов.
+// Для автоматического применения после обновлений используется watch-ru.js.
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
 
-const kit = __dirname;
-const args = process.argv.slice(2);
-const restore = args.includes("--restore");
-const dirArg = (() => {
-  const plain = args.find((a) => !a.startsWith("--"));
-  if (plain) return plain;
-  const named = args.find((a) => a.startsWith("--dir="));
-  return named ? named.slice("--dir=".length).replace(/^"|"$/g, "") : null;
-})();
+const KIT = __dirname;
 
 function hasKatex(dir) {
   try {
@@ -29,7 +22,7 @@ function hasKatex(dir) {
   }
 }
 
-function resolveAssets() {
+function resolveAssets(dirArg) {
   const candidates = [];
   if (dirArg) candidates.push(dirArg);
   if (process.env.OPENCHAMBER_APP_DIR) candidates.push(process.env.OPENCHAMBER_APP_DIR);
@@ -61,104 +54,264 @@ function resolveAssets() {
   return null;
 }
 
-const assets = resolveAssets();
-if (!assets) {
-  console.error("OpenChamber не найден. Укажите папку приложения:");
-  console.error('  node reapply.js "C:\\Users\\Вы\\AppData\\Local\\Programs\\@openchamberelectron"');
-  process.exit(1);
-}
-
-const backupDir = path.join(kit, "backup-auto");
-fs.mkdirSync(backupDir, { recursive: true });
-
-const backup = (file) => {
-  const dest = path.join(backupDir, file);
-  if (!fs.existsSync(dest)) fs.copyFileSync(path.join(assets, file), dest);
-};
-
-if (restore) {
-  const saved = fs.readdirSync(backupDir).filter((f) => f.endsWith(".js"));
-  if (saved.length === 0) {
-    console.log("Нет резервных копий в " + backupDir);
-    process.exit(0);
+function findKatex(assets) {
+  try {
+    return fs.readdirSync(assets).find((f) => /^katex\.min-.*\.js$/.test(f)) || null;
+  } catch {
+    return null;
   }
-  for (const file of saved) fs.copyFileSync(path.join(backupDir, file), path.join(assets, file));
-  console.log("[OK]  восстановлено файлов: " + saved.length + " — перезапустите OpenChamber");
-  process.exit(0);
 }
 
-const files = fs.readdirSync(assets);
-const katex = files.find((f) => /^katex\.min-.*\.js$/.test(f));
-if (!katex) {
-  console.error("Бандл katex.min-*.js не найден: " + assets);
-  process.exit(1);
+function backupDirFor(katexName) {
+  return path.join(KIT, "backup-auto", katexName.replace(/\.js$/, ""));
 }
 
-console.log("OpenChamber: " + assets);
-
-// 1. словари
-for (const name of ["ru-RU.js", "ru-flavor.js"]) {
-  fs.copyFileSync(path.join(kit, name), path.join(assets, name));
+// Старые версии установщика (до 2.10.1) оставляли в бэкапе уже частично
+// пропатченный файл. Убираем их правки, чтобы --restore возвращал оригинал.
+function sanitizeLegacyBackup(file, buf) {
+  if (/^katex\.min-.*\.js$/.test(file)) {
+    const text = buf.toString("utf8");
+    if (text.includes('import("./ru-RU.js")')) {
+      const list = text.match(/\["en","de","fr",[^\]]*\]/);
+      if (!list || !list[0].includes('"ru"')) {
+        return Buffer.from(
+          text.replace(/:e==="ru"\?await [\w$]+\(\(\)=>import\("\.\/ru-RU\.js"\),\[\]\)/, ""),
+          "utf8",
+        );
+      }
+    }
+  } else if (/^index-.*\.js$/.test(file)) {
+    const text = buf.toString("utf8");
+    if (text.includes('"zh-CN":"zh-CN",ru:"ru-RU"')) {
+      return Buffer.from(text.replace('"zh-CN":"zh-CN",ru:"ru-RU"', '"zh-CN":"zh-CN"'), "utf8");
+    }
+  }
+  return buf;
 }
-console.log("[OK]  словари ru-RU.js и ru-flavor.js записаны");
 
-// 2. ветка e==="ru" в динамическом import словарей
-{
-  const full = path.join(assets, katex);
-  const text = fs.readFileSync(full, "utf8");
+function run(options = {}) {
+  const messages = [];
+  const say = (line) => messages.push(line);
+  const assets = resolveAssets(options.dirArg || null);
+
+  if (!assets) {
+    say("OpenChamber не найден. Укажите папку приложения:");
+    say('  node reapply.js "C:\\Users\\Вы\\AppData\\Local\\Programs\\@openchamberelectron"');
+    return { ok: false, code: 1, changed: false, assets: null, messages };
+  }
+
+  const files = fs.readdirSync(assets);
+  const katexName = files.find((f) => /^katex\.min-.*\.js$/.test(f));
+  if (!katexName) {
+    say("Бандл katex.min-*.js не найден: " + assets);
+    return { ok: false, code: 1, changed: false, assets, messages };
+  }
+
+  const backupDir = backupDirFor(katexName);
+  const katexPath = path.join(assets, katexName);
+
+  const backup = (file) => {
+    const dest = path.join(backupDir, file);
+    if (fs.existsSync(dest)) return;
+    fs.mkdirSync(backupDir, { recursive: true });
+    const src = fs.readFileSync(path.join(assets, file));
+    fs.writeFileSync(dest, sanitizeLegacyBackup(file, src));
+  };
+
+  if (options.restore) {
+    if (!fs.existsSync(backupDir)) {
+      say("Нет резервной копии для " + katexName + " в " + path.join(KIT, "backup-auto"));
+      return { ok: true, code: 0, changed: false, assets, messages };
+    }
+    const saved = fs.readdirSync(backupDir).filter((f) => f.endsWith(".js"));
+    if (saved.length === 0) {
+      say("Нет резервных копий в " + backupDir);
+      return { ok: true, code: 0, changed: false, assets, messages };
+    }
+    for (const file of saved) {
+      fs.copyFileSync(path.join(backupDir, file), path.join(assets, file));
+    }
+    say("[OK]  восстановлено файлов: " + saved.length + " — перезапустите OpenChamber");
+    return { ok: true, code: 0, changed: true, assets, messages };
+  }
+
+  say("OpenChamber: " + assets);
+  let changed = false;
+  const errors = [];
+
+  // 1. Словари (копируем, только если отличаются, чтобы не дёргать watcher).
+  for (const name of ["ru-RU.js", "ru-flavor.js"]) {
+    const src = path.join(KIT, name);
+    const dest = path.join(assets, name);
+    if (!fs.existsSync(src)) {
+      if (name === "ru-RU.js") {
+        errors.push("В папке установщика нет " + name);
+        continue;
+      }
+      say("[!]   " + name + " отсутствует в установщике — пропускаю");
+      continue;
+    }
+    const srcBuf = fs.readFileSync(src);
+    let same = false;
+    try {
+      same = fs.readFileSync(dest).equals(srcBuf);
+    } catch {}
+    if (!same) {
+      fs.writeFileSync(dest, srcBuf);
+      changed = true;
+      say("[OK]  словарь " + name + " записан");
+    } else {
+      say("[OK]  словарь " + name + " актуален");
+    }
+  }
+
+  // 2. katex.min-*.js: импорт словаря, список языков, подписи, определение локали.
+  const original = fs.readFileSync(katexPath, "utf8");
+  let text = original;
+
+  // 2a. ветка e==="ru" в динамическом import словарей
   if (text.includes('import("./ru-RU.js")')) {
-    console.log("[OK]  словарь ru-RU.js уже подключён: " + katex);
+    say("[OK]  ветка импорта ru-RU.js уже подключена: " + katexName);
   } else {
-    const probe = text.match(/await (\w+)\(\(\)=>import\("\.\/(?:de|he|fr|gl)-[^"]+"\),\[\]\)/);
-    if (!probe) {
-      console.error("[X]   не найден динамический import словарей в " + katex);
-      process.exit(2);
+    const probe = text.match(/await ([\w$]+)\(\(\)=>import\("\.\/(?:de|he|fr|gl|uk|it|nl)-[^"]+"\),\[\]\)/);
+    const end = probe ? text.indexOf(":{dict:", probe.index) : -1;
+    if (!probe || end === -1) {
+      errors.push("не найден динамический import словарей в " + katexName);
+    } else {
+      text = text.slice(0, end) + ':e==="ru"?await ' + probe[1] + '(()=>import("./ru-RU.js"),[])' + text.slice(end);
+      say("[OK]  подключён словарь ru-RU.js: " + katexName);
     }
-    const helper = probe[1];
-    const end = text.indexOf(":{dict:", probe.index);
-    if (end === -1) {
-      console.error("[X]   не найден конец цепочки словарей в " + katex);
-      process.exit(2);
-    }
-    backup(katex);
-    const patched =
-      text.slice(0, end) + ':e==="ru"?await ' + helper + '(()=>import("./ru-RU.js"),[])' + text.slice(end);
-    fs.writeFileSync(full, patched, "utf8");
-    console.log("[OK]  подключён словарь ru-RU.js: " + katex);
   }
-}
 
-// 3. карта локалей ru -> ru-RU
-{
-  const owners = files.filter(
-    (f) => f.endsWith(".js") && fs.readFileSync(path.join(assets, f), "utf8").includes('ru:"ru-RU"'),
-  );
-  if (owners.length > 0) {
-    console.log('[OK]  карта локалей уже содержит ru:"ru-RU"');
-  } else {
-    let done = false;
-    for (const f of files) {
-      if (!f.endsWith(".js")) continue;
-      const full = path.join(assets, f);
-      const text = fs.readFileSync(full, "utf8");
-      if (!text.includes('en:"en-US"') || !text.includes('"zh-CN":"zh-CN"')) continue;
-      backup(f);
-      fs.writeFileSync(full, text.replace('"zh-CN":"zh-CN"', '"zh-CN":"zh-CN",ru:"ru-RU"'), "utf8");
-      console.log('[OK]  карта локалей: ru:"ru-RU" — ' + f);
-      done = true;
-      break;
+  // 2b. список доступных языков (LOCALES)
+  {
+    const list = text.match(/\["en","de","fr",[^\]]*\]/);
+    if (!list) {
+      say("[!]   список языков не найден в " + katexName + " (возможно, изменился формат)");
+    } else if (list[0].includes('"ru"')) {
+      say('[OK]  "ru" уже в списке языков');
+    } else {
+      text = text.replace(list[0], list[0].slice(0, -1) + ',"ru"]');
+      say('[OK]  язык "ru" добавлен в список языков');
     }
-    if (!done) console.log("[!]   файл с картой локалей не найден (необязательно)");
   }
+
+  // 2c. карта подписей языков
+  {
+    const map = text.match(/\{en:"common\.language\.english",[^}]*\}/);
+    if (!map) {
+      say("[!]   карта подписей языков не найдена в " + katexName);
+    } else if (map[0].includes('ru:"common.language.russian"')) {
+      say("[OK]  подпись языка ru уже в карте");
+    } else {
+      text = text.replace(map[0], map[0].slice(0, -1) + ',ru:"common.language.russian"}');
+      say("[OK]  подпись языка ru добавлена в карту");
+    }
+  }
+
+  // 2d. английская подпись для русского (базовый словарь в katex)
+  {
+    if (text.includes('"common.language.russian":"')) {
+      say("[OK]  подпись common.language.russian уже в базовом словаре");
+    } else {
+      const anchor = '"common.language.english":"English",';
+      if (text.includes(anchor)) {
+        text = text.replace(anchor, anchor + '"common.language.russian":"Russian",');
+        say("[OK]  подпись common.language.russian добавлена в базовый словарь");
+      } else {
+        say("[!]   базовый словарь с common.language.english не найден в " + katexName);
+      }
+    }
+  }
+
+  // 2e. определение локали из языка системы/настроек (ru, ru-RU, ru_RU)
+  {
+    if (/return"ru"/.test(text)) {
+      say("[OK]  определение локали ru уже есть");
+    } else {
+      const anchor = 'if(t.startsWith("en"))return"en";';
+      if (text.includes(anchor)) {
+        text = text.replace(anchor, anchor + 'if(t==="ru"||t.startsWith("ru-"))return"ru";');
+        say("[OK]  определение локали ru добавлено");
+      } else {
+        say("[!]   функция определения локали не найдена в " + katexName);
+      }
+    }
+  }
+
+  if (errors.length === 0 && text !== original) {
+    backup(katexName);
+    fs.writeFileSync(katexPath, text, "utf8");
+    changed = true;
+  }
+
+  // 3. карта локалей ru -> ru-RU (обычно в index-*.js)
+  {
+    const readIf = (f) => {
+      try {
+        return fs.readFileSync(path.join(assets, f), "utf8");
+      } catch {
+        return "";
+      }
+    };
+    const jsFiles = fs.readdirSync(assets).filter((f) => f.endsWith(".js") && f !== katexName && !f.startsWith("ru-"));
+    const indexFiles = jsFiles.filter((f) => /^index-.*\.js$/.test(f));
+    const mapOwners = indexFiles.filter((f) => readIf(f).includes('ru:"ru-RU"'));
+    if (mapOwners.length > 0) {
+      say('[OK]  карта локалей уже содержит ru:"ru-RU"');
+    } else {
+      let target = indexFiles.find((f) => {
+        const t = readIf(f);
+        return t.includes('en:"en-US"') && t.includes('de:"de-DE"');
+      });
+      if (!target) {
+        target = jsFiles.find((f) => {
+          if (/^(katex\.min|vendor-|share-document|sw)/.test(f)) return false;
+          const t = readIf(f);
+          if (t.length > 2000000) return false;
+          return t.includes('en:"en-US"') && t.includes('de:"de-DE"') && t.includes('"zh-CN":"zh-CN"');
+        });
+      }
+      if (target) {
+        const t = readIf(target);
+        const patched = t.replace('en:"en-US",', 'en:"en-US",ru:"ru-RU",');
+        if (patched !== t) {
+          backup(target);
+          fs.writeFileSync(path.join(assets, target), patched, "utf8");
+          changed = true;
+          say('[OK]  карта локалей: ru:"ru-RU" — ' + target);
+        } else {
+          say("[!]   не удалось добавить ru:\"ru-RU\" в " + target);
+        }
+      } else {
+        say("[!]   файл с картой локалей не найден (необязательно)");
+      }
+    }
+  }
+
+  if (errors.length > 0) {
+    for (const e of errors) say("[X]   " + e);
+    return { ok: false, code: 2, changed: false, assets, messages };
+  }
+
+  if (changed) {
+    say("\nГОТОВО. Перезапустите OpenChamber (или обновите страницу) и выберите «Русский» в Настройках → Общие → Язык.");
+  }
+  return { ok: true, code: 0, changed, assets, messages };
 }
 
-// 4. ru-flavor (необязательно): только проверяем
-{
-  const owners = files.filter(
-    (f) => f.endsWith(".js") && fs.readFileSync(path.join(assets, f), "utf8").includes("ru-flavor"),
-  );
-  if (owners.length > 0) console.log("[OK]  ru-flavor.js подключён: " + owners[0]);
-  else console.log("[!]   ru-flavor.js не подключён (необязательно) — словарь работает и без него");
+if (require.main === module) {
+  const args = process.argv.slice(2);
+  const restore = args.includes("--restore");
+  const dirArg = (() => {
+    const plain = args.find((a) => !a.startsWith("--"));
+    if (plain) return plain;
+    const named = args.find((a) => a.startsWith("--dir="));
+    return named ? named.slice("--dir=".length).replace(/^"|"$/g, "") : null;
+  })();
+  const result = run({ dirArg, restore });
+  for (const line of result.messages) console.log(line);
+  process.exit(result.code);
 }
 
-console.log("\nГОТОВО. Перезапустите OpenChamber и выберите «Русский» в Настройках → Общие → Язык.");
+module.exports = { run, resolveAssets, findKatex, backupDirFor, KIT };

@@ -7,6 +7,7 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
+node autostart.js --remove
 node reapply.js --restore
 echo.
 pause
