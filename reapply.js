@@ -209,15 +209,19 @@ function run(options = {}) {
     }
   }
 
-  // 2d. английская подпись для русского (базовый словарь в katex)
+  // 2d. подпись для русского в базовом словаре (в списке показываем «Русский»)
   {
-    if (text.includes('"common.language.russian":"')) {
+    const ruLabel = '"common.language.russian":"\\u0420\\u0443\\u0441\\u0441\\u043a\\u0438\\u0439"';
+    if (text.includes(ruLabel)) {
       say("[OK]  подпись common.language.russian уже в базовом словаре");
+    } else if (text.includes('"common.language.russian":"Russian"')) {
+      text = text.replace('"common.language.russian":"Russian"', ruLabel);
+      say("[OK]  подпись в списке языков исправлена на «Русский»");
     } else {
       const anchor = '"common.language.english":"English",';
       if (text.includes(anchor)) {
-        text = text.replace(anchor, anchor + '"common.language.russian":"Russian",');
-        say("[OK]  подпись common.language.russian добавлена в базовый словарь");
+        text = text.replace(anchor, anchor + ruLabel + ",");
+        say("[OK]  подпись «Русский» добавлена в базовый словарь");
       } else {
         say("[!]   базовый словарь с common.language.english не найден в " + katexName);
       }
@@ -243,6 +247,54 @@ function run(options = {}) {
     backup(katexName);
     fs.writeFileSync(katexPath, text, "utf8");
     changed = true;
+  }
+
+  // 2f. загрузчик шутливых фраз (flavor): q_t["ru"] должен возвращать ru-flavor.js,
+  //     иначе переключение на ru падает с "q_t[t] is not a function".
+  {
+    const candidates = fs
+      .readdirSync(assets)
+      .filter((f) => {
+        if (!f.endsWith(".js") || f === katexName || f.startsWith("ru-") || f.startsWith("vendor-")) return false;
+        if (/^(share-document|sw)\.js$/.test(f)) return false;
+        if (/^(ar|de|es|fr|gl|he|it|ja|ko|nl|pl|pt-BR|tr|uk|zh-CN|zh-TW)-[A-Za-z0-9_-]+\.js$/.test(f)) return false;
+        try {
+          const st = fs.statSync(path.join(assets, f));
+          return st.size > 300 * 1024 && st.size < 12 * 1024 * 1024;
+        } catch {
+          return false;
+        }
+      });
+    let flavorFound = false;
+    for (const f of candidates) {
+      const full = path.join(assets, f);
+      let t;
+      try {
+        t = fs.readFileSync(full, "utf8");
+      } catch {
+        continue;
+      }
+      const map = t.match(/de:\(\)=>(\w+)\(\(\)=>import\("\.\/de-[^"]+"\),\[\]\)/);
+      if (!map) continue;
+      flavorFound = true;
+      if (t.includes('import("./ru-flavor.js")')) {
+        say("[OK]  ru-flavor.js уже подключён: " + f);
+      } else {
+        const anchor = map[0];
+        const addition = ',ru:()=>' + map[1] + '(()=>import("./ru-flavor.js"),[])';
+        const patched = t.replace(anchor, anchor + addition);
+        if (patched !== t) {
+          backup(f);
+          fs.writeFileSync(full, patched, "utf8");
+          changed = true;
+          say("[OK]  ru-flavor.js подключён: " + f);
+        }
+      }
+      break;
+    }
+    if (!flavorFound) {
+      say("[!]   загрузчик ru-flavor.js не найден (переключение может работать без шутливых фраз)");
+    }
   }
 
   // 3. карта локалей ru -> ru-RU (обычно в index-*.js)
@@ -295,7 +347,7 @@ function run(options = {}) {
   }
 
   if (changed) {
-    say("\nГОТОВО. Перезапустите OpenChamber (или обновите страницу) и выберите «Русский» в Настройках → Общие → Язык.");
+    say("\nГОТОВО. Перезапустите OpenChamber (или обновите страницу) и выберите «Русский» в Настройках → Внешний вид → Локализация → Язык.");
   }
   return { ok: true, code: 0, changed, assets, messages };
 }
