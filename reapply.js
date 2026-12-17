@@ -274,7 +274,7 @@ function run(options = {}) {
       } catch {
         continue;
       }
-      const map = t.match(/de:\(\)=>(\w+)\(\(\)=>import\("\.\/de-[^"]+"\),\[\]\)/);
+      const map = t.match(/de:\(\)=>([\w$]+)\(\(\)=>import\("\.\/de-[^"]+"\),\[\]\)/);
       if (!map) continue;
       flavorFound = true;
       if (t.includes('import("./ru-flavor.js")')) {
