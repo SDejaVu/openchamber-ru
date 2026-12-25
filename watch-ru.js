@@ -82,6 +82,10 @@ function calcSignature(appDir) {
       if (/^(index|penDragRelay|store)-.*\.js$/.test(f)) sig += "|" + f + ":" + statSig(path.join(assets, f));
     }
   } catch {}
+  try {
+    const asar = path.resolve(assets, "..", "..", "app.asar");
+    sig += "|app.asar:" + statSig(asar);
+  } catch {}
   return sig;
 }
 

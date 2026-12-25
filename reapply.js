@@ -11,8 +11,18 @@
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
+const { patchAsar } = require("./native-ru.js");
 
 const KIT = __dirname;
+
+function findAsarPath(assets) {
+  try {
+    const p = path.resolve(assets, "..", "..", "app.asar");
+    return fs.existsSync(p) && fs.statSync(p).isFile() ? p : null;
+  } catch {
+    return null;
+  }
+}
 
 function hasKatex(dir) {
   try {
@@ -137,19 +147,28 @@ function run(options = {}) {
   };
 
   if (options.restore) {
-    if (!fs.existsSync(backupDir)) {
-      say("Нет резервной копии для " + markerName + " в " + path.join(KIT, "backup-auto"));
-      return { ok: true, code: 0, changed: false, assets, messages };
-    }
-    const saved = fs.readdirSync(backupDir).filter((f) => f.endsWith(".js"));
-    if (saved.length === 0) {
-      say("Нет резервных копий в " + backupDir);
-      return { ok: true, code: 0, changed: false, assets, messages };
-    }
+    let restored = 0;
+    const saved = fs.existsSync(backupDir) ? fs.readdirSync(backupDir).filter((f) => f.endsWith(".js")) : [];
     for (const file of saved) {
       fs.copyFileSync(path.join(backupDir, file), path.join(assets, file));
+      restored++;
     }
-    say("[OK]  восстановлено файлов: " + saved.length + " — перезапустите OpenChamber");
+    const asarPath = findAsarPath(assets);
+    const asarBackup = path.join(KIT, "backup-auto", "app.asar", "app.asar");
+    if (asarPath && fs.existsSync(asarBackup)) {
+      try {
+        fs.copyFileSync(asarBackup, asarPath);
+        restored++;
+      } catch (e) {
+        say("[X]   не удалось восстановить app.asar: " + ((e && e.message) || e));
+        return { ok: false, code: 2, changed: false, assets, messages };
+      }
+    }
+    if (restored === 0) {
+      say("Нет резервных копий для " + markerName + " в " + path.join(KIT, "backup-auto"));
+      return { ok: true, code: 0, changed: false, assets, messages };
+    }
+    say("[OK]  восстановлено файлов: " + restored + " — перезапустите OpenChamber");
     return { ok: true, code: 0, changed: true, assets, messages };
   }
 
@@ -473,6 +492,31 @@ function run(options = {}) {
         } else {
           say("[!]   файл с картой локалей не найден (необязательно)");
         }
+      }
+    }
+  }
+
+  // 4. Нативное меню Electron (app.asar): главное меню, трей, контекстные меню, диалоги.
+  {
+    const asarPath = findAsarPath(assets);
+    if (!asarPath) {
+      say("[=]   app.asar не найден — нативное меню не патчится");
+    } else if (errors.length === 0) {
+      try {
+        const ruSrc = fs.readFileSync(path.join(KIT, "ru-RU.js"), "utf8");
+        const ruDict = JSON.parse(ruSrc.slice(ruSrc.indexOf("{"), ruSrc.lastIndexOf("};export") + 1));
+        const backupFile = path.join(KIT, "backup-auto", "app.asar", "app.asar");
+        const res = patchAsar(asarPath, { ruDict, backupFile, say });
+        if (res.skipped) {
+          say("[!]   нативное меню: " + res.skipped);
+        } else if (res.changed) {
+          changed = true;
+          say("[OK]  нативное меню переведено: app.asar (" + res.updated.join(", ") + ")");
+        } else {
+          say("[OK]  нативное меню уже переведено: app.asar");
+        }
+      } catch (e) {
+        errors.push("не удалось перевести нативное меню (app.asar): " + ((e && e.message) || e));
       }
     }
   }
