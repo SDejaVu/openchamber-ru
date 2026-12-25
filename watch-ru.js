@@ -5,7 +5,7 @@
 // можно запустить вручную: node watch-ru.js
 const fs = require("fs");
 const path = require("path");
-const { run, resolveAssets, findKatex } = require("./reapply.js");
+const { run, resolveAssets, findKatex, findStore } = require("./reapply.js");
 
 const KIT = __dirname;
 const LOG = path.join(KIT, "auto-apply.log");
@@ -70,14 +70,16 @@ function calcSignature(appDir) {
   const assets = resolveAssets(appDir);
   if (!assets) return "no-assets";
   const katex = findKatex(assets);
-  if (!katex) return assets + "|no-katex";
-  let sig = assets + "|" + katex + "|" + statSig(path.join(assets, katex));
+  const store = katex ? null : findStore(assets);
+  if (!katex && !store) return assets + "|no-bundle";
+  const marker = katex || store;
+  let sig = assets + "|" + marker + "|" + statSig(path.join(assets, marker));
   for (const name of ["ru-RU.js", "ru-flavor.js"]) {
     sig += "|" + name + ":" + statSig(path.join(assets, name));
   }
   try {
     for (const f of fs.readdirSync(assets)) {
-      if (/^index-.*\.js$/.test(f)) sig += "|" + f + ":" + statSig(path.join(assets, f));
+      if (/^(index|penDragRelay|store)-.*\.js$/.test(f)) sig += "|" + f + ":" + statSig(path.join(assets, f));
     }
   } catch {}
   return sig;

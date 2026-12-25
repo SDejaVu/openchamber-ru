@@ -5,9 +5,9 @@
 //   node reapply.js --dir="D:\Apps\OpenChamber"
 //   node reapply.js --restore       вернуть исходные бандлы из backup-auto
 //
-// Скрипт не зависит от версии: находит katex.min-*.js сам, поэтому работает
-// после обновлений OpenChamber, когда меняются хэши в именах файлов.
-// Для автоматического применения после обновлений используется watch-ru.js.
+// Скрипт не зависит от версии: поддерживает и старую схему с katex.min-*.js,
+// и новую схему OpenChamber 2.12+ (store-*.js + penDragRelay-*.js). Файлы
+// находятся по содержимому, поэтому работает после обновлений с новыми хэшами.
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
@@ -20,6 +20,23 @@ function hasKatex(dir) {
   } catch {
     return false;
   }
+}
+
+function findStore(dir) {
+  try {
+    const files = fs.readdirSync(dir).filter((f) => /^store-[A-Za-z0-9_-]+\.js$/.test(f));
+    for (const f of files) {
+      try {
+        const t = fs.readFileSync(path.join(dir, f), "utf8");
+        if (t.includes("openchamber.i18n.v1") && t.includes("common.language.english")) return f;
+      } catch {}
+    }
+  } catch {}
+  return null;
+}
+
+function hasAnyLayout(dir) {
+  return hasKatex(dir) || !!findStore(dir);
 }
 
 function resolveAssets(dirArg) {
@@ -48,7 +65,7 @@ function resolveAssets(dirArg) {
       ["assets"],
     ]) {
       const dir = path.join(base, ...rel);
-      if (hasKatex(dir)) return dir;
+      if (hasAnyLayout(dir)) return dir;
     }
   }
   return null;
@@ -62,8 +79,8 @@ function findKatex(assets) {
   }
 }
 
-function backupDirFor(katexName) {
-  return path.join(KIT, "backup-auto", katexName.replace(/\.js$/, ""));
+function backupDirFor(bundleName) {
+  return path.join(KIT, "backup-auto", bundleName.replace(/\.js$/, ""));
 }
 
 // Старые версии установщика (до 2.10.1) оставляли в бэкапе уже частично
@@ -102,13 +119,14 @@ function run(options = {}) {
 
   const files = fs.readdirSync(assets);
   const katexName = files.find((f) => /^katex\.min-.*\.js$/.test(f));
-  if (!katexName) {
-    say("Бандл katex.min-*.js не найден: " + assets);
+  const newStoreName = katexName ? null : findStore(assets);
+  if (!katexName && !newStoreName) {
+    say("Бандл локализации не найден (ни katex.min-*.js, ни store-*.js): " + assets);
     return { ok: false, code: 1, changed: false, assets, messages };
   }
 
-  const backupDir = backupDirFor(katexName);
-  const katexPath = path.join(assets, katexName);
+  const markerName = katexName || newStoreName;
+  const backupDir = backupDirFor(markerName);
 
   const backup = (file) => {
     const dest = path.join(backupDir, file);
@@ -120,7 +138,7 @@ function run(options = {}) {
 
   if (options.restore) {
     if (!fs.existsSync(backupDir)) {
-      say("Нет резервной копии для " + katexName + " в " + path.join(KIT, "backup-auto"));
+      say("Нет резервной копии для " + markerName + " в " + path.join(KIT, "backup-auto"));
       return { ok: true, code: 0, changed: false, assets, messages };
     }
     const saved = fs.readdirSync(backupDir).filter((f) => f.endsWith(".js"));
@@ -165,178 +183,296 @@ function run(options = {}) {
     }
   }
 
-  // 2. katex.min-*.js: импорт словаря, список языков, подписи, определение локали.
-  const original = fs.readFileSync(katexPath, "utf8");
-  let text = original;
+  if (newStoreName) {
+    // ---- OpenChamber 2.12+: i18n-store + locale chunks + flavor loader ----
+    const storePath = path.join(assets, newStoreName);
+    const originalStore = fs.readFileSync(storePath, "utf8");
+    let st = originalStore;
 
-  // 2a. ветка e==="ru" в динамическом import словарей
-  if (text.includes('import("./ru-RU.js")')) {
-    say("[OK]  ветка импорта ru-RU.js уже подключена: " + katexName);
-  } else {
-    const probe = text.match(/await ([\w$]+)\(\(\)=>import\("\.\/(?:de|he|fr|gl|uk|it|nl)-[^"]+"\),\[\]\)/);
-    const end = probe ? text.indexOf(":{dict:", probe.index) : -1;
-    if (!probe || end === -1) {
-      errors.push("не найден динамический import словарей в " + katexName);
-    } else {
-      text = text.slice(0, end) + ':e==="ru"?await ' + probe[1] + '(()=>import("./ru-RU.js"),[])' + text.slice(end);
-      say("[OK]  подключён словарь ru-RU.js: " + katexName);
-    }
-  }
-
-  // 2b. список доступных языков (LOCALES)
-  {
-    const list = text.match(/\["en","de","fr",[^\]]*\]/);
-    if (!list) {
-      say("[!]   список языков не найден в " + katexName + " (возможно, изменился формат)");
-    } else if (list[0].includes('"ru"')) {
-      say('[OK]  "ru" уже в списке языков');
-    } else {
-      text = text.replace(list[0], list[0].slice(0, -1) + ',"ru"]');
-      say('[OK]  язык "ru" добавлен в список языков');
-    }
-  }
-
-  // 2c. карта подписей языков
-  {
-    const map = text.match(/\{en:"common\.language\.english",[^}]*\}/);
-    if (!map) {
-      say("[!]   карта подписей языков не найдена в " + katexName);
-    } else if (map[0].includes('ru:"common.language.russian"')) {
-      say("[OK]  подпись языка ru уже в карте");
-    } else {
-      text = text.replace(map[0], map[0].slice(0, -1) + ',ru:"common.language.russian"}');
-      say("[OK]  подпись языка ru добавлена в карту");
-    }
-  }
-
-  // 2d. подпись для русского в базовом словаре (в списке показываем «Русский»)
-  {
-    const ruLabel = '"common.language.russian":"\\u0420\\u0443\\u0441\\u0441\\u043a\\u0438\\u0439"';
-    if (text.includes(ruLabel)) {
-      say("[OK]  подпись common.language.russian уже в базовом словаре");
-    } else if (text.includes('"common.language.russian":"Russian"')) {
-      text = text.replace('"common.language.russian":"Russian"', ruLabel);
-      say("[OK]  подпись в списке языков исправлена на «Русский»");
-    } else {
-      const anchor = '"common.language.english":"English",';
-      if (text.includes(anchor)) {
-        text = text.replace(anchor, anchor + ruLabel + ",");
-        say("[OK]  подпись «Русский» добавлена в базовый словарь");
+    // список языков
+    {
+      const list = st.match(/\[`en`,`de`,`fr`[^\]]*\]/);
+      if (!list) {
+        say("[!]   список языков не найден в " + newStoreName + " (возможно, изменился формат)");
+      } else if (list[0].includes("`ru`")) {
+        say('[OK]  "ru" уже в списке языков');
       } else {
-        say("[!]   базовый словарь с common.language.english не найден в " + katexName);
+        st = st.replace(list[0], list[0].slice(0, -1) + ",`ru`]");
+        say('[OK]  язык "ru" добавлен в список языков');
       }
     }
-  }
 
-  // 2e. определение локали из языка системы/настроек (ru, ru-RU, ru_RU)
-  {
-    if (/return"ru"/.test(text)) {
-      say("[OK]  определение локали ru уже есть");
-    } else {
-      const anchor = 'if(t.startsWith("en"))return"en";';
-      if (text.includes(anchor)) {
-        text = text.replace(anchor, anchor + 'if(t==="ru"||t.startsWith("ru-"))return"ru";');
-        say("[OK]  определение локали ru добавлено");
+    // карта подписей языков
+    {
+      const map = st.match(/\{en:`common\.language\.english`,fr:[^}]*\}/);
+      if (!map) {
+        say("[!]   карта подписей языков не найдена в " + newStoreName);
+      } else if (map[0].includes("ru:`common.language.russian`")) {
+        say("[OK]  подпись языка ru уже в карте");
       } else {
-        say("[!]   функция определения локали не найдена в " + katexName);
+        st = st.replace(map[0], map[0].slice(0, -1) + ",ru:`common.language.russian`}");
+        say("[OK]  подпись языка ru добавлена в карту");
       }
     }
-  }
 
-  if (errors.length === 0 && text !== original) {
-    backup(katexName);
-    fs.writeFileSync(katexPath, text, "utf8");
-    changed = true;
-  }
-
-  // 2f. загрузчик шутливых фраз (flavor): q_t["ru"] должен возвращать ru-flavor.js,
-  //     иначе переключение на ru падает с "q_t[t] is not a function".
-  {
-    const candidates = fs
-      .readdirSync(assets)
-      .filter((f) => {
-        if (!f.endsWith(".js") || f === katexName || f.startsWith("ru-") || f.startsWith("vendor-")) return false;
-        if (/^(share-document|sw)\.js$/.test(f)) return false;
-        if (/^(ar|de|es|fr|gl|he|it|ja|ko|nl|pl|pt-BR|tr|uk|zh-CN|zh-TW)-[A-Za-z0-9_-]+\.js$/.test(f)) return false;
-        try {
-          const st = fs.statSync(path.join(assets, f));
-          return st.size > 300 * 1024 && st.size < 12 * 1024 * 1024;
-        } catch {
-          return false;
-        }
-      });
-    let flavorFound = false;
-    for (const f of candidates) {
-      const full = path.join(assets, f);
-      let t;
-      try {
-        t = fs.readFileSync(full, "utf8");
-      } catch {
-        continue;
-      }
-      const map = t.match(/de:\(\)=>([\w$]+)\(\(\)=>import\("\.\/de-[^"]+"\),\[\]\)/);
-      if (!map) continue;
-      flavorFound = true;
-      if (t.includes('import("./ru-flavor.js")')) {
-        say("[OK]  ru-flavor.js уже подключён: " + f);
+    // подпись «Русский» в базовом английском словаре (чтобы её видел и английский UI)
+    {
+      if (st.includes('"common.language.russian"')) {
+        say("[OK]  подпись common.language.russian уже в базовом словаре");
       } else {
-        const anchor = map[0];
-        const addition = ',ru:()=>' + map[1] + '(()=>import("./ru-flavor.js"),[])';
-        const patched = t.replace(anchor, anchor + addition);
-        if (patched !== t) {
-          backup(f);
-          fs.writeFileSync(full, patched, "utf8");
-          changed = true;
-          say("[OK]  ru-flavor.js подключён: " + f);
-        }
-      }
-      break;
-    }
-    if (!flavorFound) {
-      say("[!]   загрузчик ru-flavor.js не найден (переключение может работать без шутливых фраз)");
-    }
-  }
-
-  // 3. карта локалей ru -> ru-RU (обычно в index-*.js)
-  {
-    const readIf = (f) => {
-      try {
-        return fs.readFileSync(path.join(assets, f), "utf8");
-      } catch {
-        return "";
-      }
-    };
-    const jsFiles = fs.readdirSync(assets).filter((f) => f.endsWith(".js") && f !== katexName && !f.startsWith("ru-"));
-    const indexFiles = jsFiles.filter((f) => /^index-.*\.js$/.test(f));
-    const mapOwners = indexFiles.filter((f) => readIf(f).includes('ru:"ru-RU"'));
-    if (mapOwners.length > 0) {
-      say('[OK]  карта локалей уже содержит ru:"ru-RU"');
-    } else {
-      let target = indexFiles.find((f) => {
-        const t = readIf(f);
-        return t.includes('en:"en-US"') && t.includes('de:"de-DE"');
-      });
-      if (!target) {
-        target = jsFiles.find((f) => {
-          if (/^(katex\.min|vendor-|share-document|sw)/.test(f)) return false;
-          const t = readIf(f);
-          if (t.length > 2000000) return false;
-          return t.includes('en:"en-US"') && t.includes('de:"de-DE"') && t.includes('"zh-CN":"zh-CN"');
-        });
-      }
-      if (target) {
-        const t = readIf(target);
-        const patched = t.replace('en:"en-US",', 'en:"en-US",ru:"ru-RU",');
-        if (patched !== t) {
-          backup(target);
-          fs.writeFileSync(path.join(assets, target), patched, "utf8");
-          changed = true;
-          say('[OK]  карта локалей: ru:"ru-RU" — ' + target);
+        const anchor = '"common.language.english":`English`,';
+        if (st.includes(anchor)) {
+          st = st.replace(anchor, anchor + '"common.language.russian":`Русский`,');
+          say("[OK]  подпись «Русский» добавлена в базовый словарь");
         } else {
-          say("[!]   не удалось добавить ru:\"ru-RU\" в " + target);
+          say("[!]   якорь common.language.english не найден в " + newStoreName);
         }
+      }
+    }
+
+    // определение локали ru / ru-*
+    {
+      if (st.includes("return`ru`")) {
+        say("[OK]  определение локали ru уже есть");
       } else {
-        say("[!]   файл с картой локалей не найден (необязательно)");
+        const anchor = "if(t2.startsWith(`en`))return`en`;";
+        if (st.includes(anchor)) {
+          st = st.replace(anchor, anchor + "if(t2===`ru`||t2.startsWith(`ru-`))return`ru`;");
+          say("[OK]  определение локали ru добавлено");
+        } else {
+          say("[!]   функция определения локали не найдена в " + newStoreName);
+        }
+      }
+    }
+
+    // загрузчик словаря ru-RU.js в dl(e2)
+    {
+      if (st.includes('import("./ru-RU.js")')) {
+        say("[OK]  ветка импорта ru-RU.js уже подключена: " + newStoreName);
+      } else {
+        const probe = st.match(/e2===`gl`\?await ([\w$]+)\(\(\)=>import\("\.\/gl-[^"]+"\),\[\]\):\{dict:U\}\)\.dict/);
+        if (!probe) {
+          errors.push("не найден динамический import словарей в " + newStoreName);
+        } else {
+          const anchor = probe[0];
+          const fn = probe[1];
+          const repl = anchor.replace(
+            ":{dict:U}).dict",
+            ":e2===`ru`?await " + fn + '(()=>import("./ru-RU.js"),[]):{dict:U}).dict',
+          );
+          st = st.replace(anchor, repl);
+          say("[OK]  подключён словарь ru-RU.js: " + newStoreName);
+        }
+      }
+    }
+
+    if (errors.length === 0 && st !== originalStore) {
+      backup(newStoreName);
+      fs.writeFileSync(storePath, st, "utf8");
+      changed = true;
+    }
+
+    // загрузчик шутливых фраз (flavor) в penDragRelay-*.js
+    {
+      const penName = files.find((f) => /^penDragRelay-.*\.js$/.test(f));
+      if (!penName) {
+        say("[!]   penDragRelay-*.js не найден (шутливые фразы не подключены)");
+      } else {
+        const penPath = path.join(assets, penName);
+        const penText = fs.readFileSync(penPath, "utf8");
+        const map = penText.match(/de:\(\)=>([\w$]+)\(\(\)=>import\("\.\/de-[^"]+"\),\[\]\)/);
+        if (!map) {
+          say("[!]   загрузчик ru-flavor.js не найден в " + penName);
+        } else if (penText.includes('import("./ru-flavor.js")')) {
+          say("[OK]  ru-flavor.js уже подключён: " + penName);
+        } else {
+          const anchor = map[0];
+          const addition = ",ru:()=>" + map[1] + '(()=>import("./ru-flavor.js"),[])';
+          const patched = penText.replace(anchor, anchor + addition);
+          if (patched !== penText) {
+            backup(penName);
+            fs.writeFileSync(penPath, patched, "utf8");
+            changed = true;
+            say("[OK]  ru-flavor.js подключён: " + penName);
+          }
+        }
+      }
+    }
+  } else {
+    // ---- Старая схема (OpenChamber <= 2.11): katex.min-*.js + index-*.js ----
+    const katexPath = path.join(assets, katexName);
+    const original = fs.readFileSync(katexPath, "utf8");
+    let text = original;
+
+    // 2a. ветка e==="ru" в динамическом import словарей
+    if (text.includes('import("./ru-RU.js")')) {
+      say("[OK]  ветка импорта ru-RU.js уже подключена: " + katexName);
+    } else {
+      const probe = text.match(/await ([\w$]+)\(\(\)=>import\("\.\/(?:de|he|fr|gl|uk|it|nl)-[^"]+"\),\[\]\)/);
+      const end = probe ? text.indexOf(":{dict:", probe.index) : -1;
+      if (!probe || end === -1) {
+        errors.push("не найден динамический import словарей в " + katexName);
+      } else {
+        text = text.slice(0, end) + ':e==="ru"?await ' + probe[1] + '(()=>import("./ru-RU.js"),[])' + text.slice(end);
+        say("[OK]  подключён словарь ru-RU.js: " + katexName);
+      }
+    }
+
+    // 2b. список доступных языков (LOCALES)
+    {
+      const list = text.match(/\["en","de","fr",[^\]]*\]/);
+      if (!list) {
+        say("[!]   список языков не найден в " + katexName + " (возможно, изменился формат)");
+      } else if (list[0].includes('"ru"')) {
+        say('[OK]  "ru" уже в списке языков');
+      } else {
+        text = text.replace(list[0], list[0].slice(0, -1) + ',"ru"]');
+        say('[OK]  язык "ru" добавлен в список языков');
+      }
+    }
+
+    // 2c. карта подписей языков
+    {
+      const map = text.match(/\{en:"common\.language\.english",[^}]*\}/);
+      if (!map) {
+        say("[!]   карта подписей языков не найдена в " + katexName);
+      } else if (map[0].includes('ru:"common.language.russian"')) {
+        say("[OK]  подпись языка ru уже в карте");
+      } else {
+        text = text.replace(map[0], map[0].slice(0, -1) + ',ru:"common.language.russian"}');
+        say("[OK]  подпись языка ru добавлена в карту");
+      }
+    }
+
+    // 2d. подпись для русского в базовом словаре (в списке показываем «Русский»)
+    {
+      const ruLabel = '"common.language.russian":"\\u0420\\u0443\\u0441\\u0441\\u043a\\u0438\\u0439"';
+      if (text.includes(ruLabel)) {
+        say("[OK]  подпись common.language.russian уже в базовом словаре");
+      } else if (text.includes('"common.language.russian":"Russian"')) {
+        text = text.replace('"common.language.russian":"Russian"', ruLabel);
+        say("[OK]  подпись в списке языков исправлена на «Русский»");
+      } else {
+        const anchor = '"common.language.english":"English",';
+        if (text.includes(anchor)) {
+          text = text.replace(anchor, anchor + ruLabel + ",");
+          say("[OK]  подпись «Русский» добавлена в базовый словарь");
+        } else {
+          say("[!]   базовый словарь с common.language.english не найден в " + katexName);
+        }
+      }
+    }
+
+    // 2e. определение локали из языка системы/настроек (ru, ru-RU, ru_RU)
+    {
+      if (/return"ru"/.test(text)) {
+        say("[OK]  определение локали ru уже есть");
+      } else {
+        const anchor = 'if(t.startsWith("en"))return"en";';
+        if (text.includes(anchor)) {
+          text = text.replace(anchor, anchor + 'if(t==="ru"||t.startsWith("ru-"))return"ru";');
+          say("[OK]  определение локали ru добавлено");
+        } else {
+          say("[!]   функция определения локали не найдена в " + katexName);
+        }
+      }
+    }
+
+    if (errors.length === 0 && text !== original) {
+      backup(katexName);
+      fs.writeFileSync(katexPath, text, "utf8");
+      changed = true;
+    }
+
+    // 2f. загрузчик шутливых фраз (flavor): q_t["ru"] должен возвращать ru-flavor.js,
+    //     иначе переключение на ru падает с "q_t[t] is not a function".
+    {
+      const candidates = fs
+        .readdirSync(assets)
+        .filter((f) => {
+          if (!f.endsWith(".js") || f === katexName || f.startsWith("ru-") || f.startsWith("vendor-")) return false;
+          if (/^(share-document|sw)\.js$/.test(f)) return false;
+          if (/^(ar|de|es|fr|gl|he|it|ja|ko|nl|pl|pt-BR|tr|uk|zh-CN|zh-TW)-[A-Za-z0-9_-]+\.js$/.test(f)) return false;
+          try {
+            const st2 = fs.statSync(path.join(assets, f));
+            return st2.size > 300 * 1024 && st2.size < 12 * 1024 * 1024;
+          } catch {
+            return false;
+          }
+        });
+      let flavorFound = false;
+      for (const f of candidates) {
+        const full = path.join(assets, f);
+        let t;
+        try {
+          t = fs.readFileSync(full, "utf8");
+        } catch {
+          continue;
+        }
+        const map = t.match(/de:\(\)=>([\w$]+)\(\(\)=>import\("\.\/de-[^"]+"\),\[\]\)/);
+        if (!map) continue;
+        flavorFound = true;
+        if (t.includes('import("./ru-flavor.js")')) {
+          say("[OK]  ru-flavor.js уже подключён: " + f);
+        } else {
+          const anchor = map[0];
+          const addition = ',ru:()=>' + map[1] + '(()=>import("./ru-flavor.js"),[])';
+          const patched = t.replace(anchor, anchor + addition);
+          if (patched !== t) {
+            backup(f);
+            fs.writeFileSync(full, patched, "utf8");
+            changed = true;
+            say("[OK]  ru-flavor.js подключён: " + f);
+          }
+        }
+        break;
+      }
+      if (!flavorFound) {
+        say("[!]   загрузчик ru-flavor.js не найден (переключение может работать без шутливых фраз)");
+      }
+    }
+
+    // 3. карта локалей ru -> ru-RU (обычно в index-*.js)
+    {
+      const readIf = (f) => {
+        try {
+          return fs.readFileSync(path.join(assets, f), "utf8");
+        } catch {
+          return "";
+        }
+      };
+      const jsFiles = fs.readdirSync(assets).filter((f) => f.endsWith(".js") && f !== katexName && !f.startsWith("ru-"));
+      const indexFiles = jsFiles.filter((f) => /^index-.*\.js$/.test(f));
+      const mapOwners = indexFiles.filter((f) => readIf(f).includes('ru:"ru-RU"'));
+      if (mapOwners.length > 0) {
+        say('[OK]  карта локалей уже содержит ru:"ru-RU"');
+      } else {
+        let target = indexFiles.find((f) => {
+          const t = readIf(f);
+          return t.includes('en:"en-US"') && t.includes('de:"de-DE"');
+        });
+        if (!target) {
+          target = jsFiles.find((f) => {
+            if (/^(katex\.min|vendor-|share-document|sw)/.test(f)) return false;
+            const t = readIf(f);
+            if (t.length > 2000000) return false;
+            return t.includes('en:"en-US"') && t.includes('de:"de-DE"') && t.includes('"zh-CN":"zh-CN"');
+          });
+        }
+        if (target) {
+          const t = readIf(target);
+          const patched = t.replace('en:"en-US",', 'en:"en-US",ru:"ru-RU",');
+          if (patched !== t) {
+            backup(target);
+            fs.writeFileSync(path.join(assets, target), patched, "utf8");
+            changed = true;
+            say('[OK]  карта локалей: ru:"ru-RU" — ' + target);
+          } else {
+            say("[!]   не удалось добавить ru:\"ru-RU\" в " + target);
+          }
+        } else {
+          say("[!]   файл с картой локалей не найден (необязательно)");
+        }
       }
     }
   }
@@ -366,4 +502,4 @@ if (require.main === module) {
   process.exit(result.code);
 }
 
-module.exports = { run, resolveAssets, findKatex, backupDirFor, KIT };
+module.exports = { run, resolveAssets, findKatex, findStore, backupDirFor, KIT };
